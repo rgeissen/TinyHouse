@@ -2533,6 +2533,24 @@ static int tb_get_param(void *instance, const char *key, char *buf, int buf_len)
         return write_str(buf, buf_len, tmp);
     }
 
+    /* Modulation, live: where the newest sounding voice has the device pages' controls its modulation moves (filter envelope, key
+     * track, velocity, the spare envelopes, LFO and velocity / aftertouch routes), in their pot units: the cutoff, resonance, sub level and
+     * the three positions always, a grain slot's knobs only while a route moves them; {} while no voice sounds. */
+    if (!strcmp(key, "live_mod")) {
+        const tb::Voice *v = inst->engine.newestVoice();
+        if (!v) return snprintf(buf, buf_len, "{}");
+        const float *live = v->liveKnobs();
+        const float *P = inst->params();
+        char tmp[640];
+        int n = 0;
+        for (int i = 0; i < tb::LV_COUNT; i++) {
+            const int pot = tb::kLivePot[i];
+            if (i >= tb::LV_SMP1_GDENS && std::fabs(live[i] - P[pot]) < 0.005f) continue;
+            n += snprintf(tmp + n, sizeof tmp - (size_t) n, "%s\"%s\":%.2f", n ? "," : "{", tb_params[pot].key, (double) live[i]);
+        }
+        return snprintf(buf, buf_len, "%s}", tmp);
+    }
+
     if (!strcmp(key, "state")) {
         const long long t0 = inst->diag ? steady_us() : 0;
         /* The host's preset browser reads the state after EVERY detent (and the slot's autosave reads it too). A sound still waiting for the knob to rest is

@@ -113,6 +113,20 @@ inline bool isLevelDst(int d) {
     return d == MD_WT1_LEVEL || d == MD_WT2_LEVEL || d == MD_WT3_LEVEL || d == MD_SUB_LEVEL || d == MD_NOISE_LEVEL || (d >= MD_SMP1_LEVEL && d <= MD_SMP3_LEVEL);
 }
 
+/* live_mod: the device pages' controls a voice's modulation moves, in the order Voice::liveKnobs() holds them (where the voice has each now, in the
+ * control's own pot units: get_param("live_mod") names each by kLivePot). Grain slots: Density, Length, Scan, Start, three to a slot. */
+enum LiveKey {
+    LV_FLT_FREQ, LV_FLT_RES, LV_SUB_LEVEL, LV_WT1_POS, LV_WT2_POS, LV_WT3_POS,
+    LV_SMP1_GDENS, LV_SMP1_GLEN, LV_SMP1_GSCAN, LV_SMP1_GSTART, LV_SMP2_GDENS, LV_SMP2_GLEN, LV_SMP2_GSCAN, LV_SMP2_GSTART,
+    LV_SMP3_GDENS, LV_SMP3_GLEN, LV_SMP3_GSCAN, LV_SMP3_GSTART,
+    LV_COUNT
+};
+inline constexpr int kLivePot[LV_COUNT] = {
+    TB_P_FLT_FREQ, TB_P_FLT_RES, TB_P_SUB_LEVEL, TB_P_WT1_POS, TB_P_WT2_POS, TB_P_WT3_POS,
+    TB_P_SMP_GDENS, TB_P_SMP_GLEN, TB_P_SMP_GSCAN, TB_P_SMP_GSTART, TB_P_SMP2_GDENS, TB_P_SMP2_GLEN, TB_P_SMP2_GSCAN, TB_P_SMP2_GSTART,
+    TB_P_SMP3_GDENS, TB_P_SMP3_GLEN, TB_P_SMP3_GSCAN, TB_P_SMP3_GSTART,
+};
+
 inline constexpr int kModEnvs = 4;      /* the routable envelopes: 1 and 2 are on the pages, 3 and 4 (Vital presets) are hidden */
 
 struct VoiceContext {
@@ -279,6 +293,7 @@ public:
     int  currentNote() const { return midiNote; }
     uint32_t serialNumber() const { return serial; }
     float envOutput() const { return adsr.getOutput(); }
+    const float *liveKnobs() const { return liveKnob; }               /* live_mod: LiveKey's controls as this voice has them now, pot units */
 
     /* Wavetable streams this voice is rendering now. */
     int streamCount() const
@@ -608,6 +623,13 @@ public:
         /* The granular kind of each sample slot (granular.h): Density / Grain Length are knobs that a route adds to, Scan Rate is a percent (a route of a adds 4a). */
         const auto addGrains = [&](GrainCloud &gc, int levelP, int fixedP, int tuneP, int fineP, int postP, int balP, int busP, int densP, int lenP, int scanP, int startP, int winP, int winpP, int skewP, int mDens, int xb, int xc, int uniP, int detP, int spreadP, int mLvl, int panP, int mGr) {
             const float knob = sampleKnob(pot01(P[levelP]), lfoLvl[mLvl]);
+            {   /* live_mod: the slot's Density, Length, Scan and Start knobs as its routes have them (the sums below), in their pots' units */
+                float *lv = liveKnob + LV_SMP1_GDENS + 4 * ((mDens - MD_SMP1_GDENS) / 3);
+                lv[0] = std::clamp(pot01(P[densP]) + modOff[mDens], 0.0f, 1.0f) * 127.0f;
+                lv[1] = std::clamp(pot01(P[lenP]) + modOff[mDens + 1], 0.0f, 1.0f) * 127.0f;
+                lv[2] = std::clamp(P[scanP] + 400.0f * modOff[mDens + 2], -200.0f, 200.0f);
+                lv[3] = std::clamp(P[startP] * 0.01f + modOff[mGr], 0.0f, 1.0f) * 100.0f;
+            }
             if (!gc.on || !(knob > 0.0f)) return;
             const bool fixedPitch = P[fixedP] >= 0.5f;
             const float semis = (fixedPitch ? 0.0f : (float) (midiNote - gc.r->root) + c.pitchBendSemis + voicePitchMod()) + P[tuneP] + P[fineP] / 100.0f;
@@ -980,6 +1002,7 @@ private:
             oscNote[o] = (P[kFixed[o]] >= 0.5f ? 0.0f : baseNote) + P[k.tune] + modOff[k.dTun] * 12.0f + modOff[k.dPit] * 48.0f + modOff[MD_WT1_FINE + o] * 2.0f;
 
             v.position = std::clamp(pot01(P[k.pos]) + modOff[k.dPos], 0.0f, 1.0f);
+            liveKnob[LV_WT1_POS + o] = v.position * 127.0f;          /* live_mod: Position as the routes have it, on its 0..127 pot */
             {
                 if (P[TB_P_UNI_VITAL] >= 0.5f) {
                     const float knob = std::max(vitalLevelBase(pot01(P[k.level]), levelAge) + lfoLvl[k.dLvl], 0.0f);
@@ -1037,6 +1060,7 @@ private:
         /* ---- sub + noise ---- */
         subNote = baseNote + P[TB_P_SUB_TUNE];
         const float subKnob = std::clamp(pot01(P[TB_P_SUB_LEVEL]) + lfoLvl[MD_SUB_LEVEL], 0.0f, 1.0f);
+        liveKnob[LV_SUB_LEVEL] = subKnob * 127.0f;                    /* live_mod: the level knob a route moves (squared after), 0..127 */
         float subLvl = std::clamp(subKnob * subKnob + modOff[MD_SUB_LEVEL],
                                   0.0f, 1.0f);
         float subPan = 0.0f;                 /* pan control cut: centered */
@@ -1102,6 +1126,7 @@ private:
             n += ((float) midiNote - 60.0f) * pot01(P[TB_P_FLT_KEY]);
             n += env * sens * potBipolar(P[TB_P_FLT_ENV]) * filterWidth;
             n += modOff[MD_FLT_FREQ] * filterWidth;
+            liveKnob[LV_FLT_FREQ] = std::clamp(n - 8.0f, 0.0f, 127.0f);  /* live_mod: the cutoff note back on its pot (potFilterNote's inverse), before a comb's fine tune */
 
             const int ft = std::clamp((int) P[TB_P_FLT_TYPE], 0, 19);
             combType = ft >= 8 && ft < 16 ? ft - 7 : 0;                                  /* 1 Comb +, 2 Comb -, 3 Flange +, 4 Flange - */
@@ -1116,6 +1141,7 @@ private:
                                    0.0f, 1.0f);
             float q = kFilterQ / (1.0f - res * 0.99f);
             if (P[TB_P_FLT_VDL] >= 0.5f) q = vitalFilterDriveQ(q, pot01(P[TB_P_FLT_DRIVE]));
+            liveKnob[LV_FLT_RES] = res * 127.0f;                         /* live_mod: the resonance on its 0..127 pot */
 
             static const Filter::Type kTypes[8] = {
                 Filter::lowpass, Filter::lowpass, Filter::highpass, Filter::highpass,
@@ -1340,6 +1366,7 @@ private:
     float ctransOf(float potV, int dst) const { const float t = (potV - 64.0f) * 0.75f; return modOff[dst] != 0.0f ? std::clamp(t + modOff[dst] * 84.0f, 0.0f, 84.0f) : t; }
     float blendOf(float potV, int dst) const { return std::clamp(potV * (1.0f / 127.0f) + modOff[dst], 0.0f, 1.0f) * 2.0f; }
     float modOff[MD_COUNT] = {};        /* their summed offset per destination */
+    float liveKnob[LV_COUNT] = {};      /* live_mod: LiveKey's controls as this voice has them, pot units (written each block) */
     /* Vital's random modulators (random_lfo.cpp), one set per voice: a new random value is drawn for every note. Perlin and Sine glide from the last value to the next over each cycle; Sample and Hold
      * steps to the next at the end of the cycle; Lorenz runs the attractor (a sample-rate loop, a block at a time). Each reads 0..1, as Vital's do. */
     uint32_t rnSeed = 12345u;
