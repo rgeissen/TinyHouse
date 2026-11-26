@@ -197,6 +197,16 @@ public:
 
     void allNotesOff(bool allowTail);
 
+    /* live_mod: the newest sounding voice (highest serial, release tails included), nullptr while none sounds */
+    const Voice *newestVoice() const
+    {
+        const Voice *best = nullptr;
+        for (auto &v : voices)
+            if (v.isActive() && (!best || v.serialNumber() > best->serialNumber()))
+                best = &v;
+        return best;
+    }
+
     /* The note pattern (null or empty: keys play their own note). Swapped in like a table; the players restart. */
     void setClip(std::shared_ptr<const Clip> c) { std::atomic_store(&clipSp, std::move(c)); clipEpoch.fetch_add(1); }
 
