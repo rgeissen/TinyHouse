@@ -294,6 +294,8 @@ public:
     uint32_t serialNumber() const { return serial; }
     float envOutput() const { return adsr.getOutput(); }
     const float *liveKnobs() const { return liveKnob; }               /* live_mod: LiveKey's controls as this voice has them now, pot units */
+    const VoicedWTParams &oscParams(int o) const { return vp[o]; }   /* wtN_frame: oscillator o as this voice plays it (position, warps), written each block */
+    const GrainCloud &grainCloud(int slot) const { return slot == 2 ? gran3 : slot == 1 ? gran2 : gran; }   /* smpN_grains: a sample slot's grains in its Granular kind */
 
     /* Wavetable streams this voice is rendering now. */
     int streamCount() const

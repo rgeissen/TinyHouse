@@ -119,15 +119,34 @@ struct GrainCloud {
         own = set;
         r = set ? set->pick(note, vel) : nullptr;
         on = r != nullptr;
+        viewFrames = r ? (long) r->frames : 0;
         for (auto &g : grains) g.alive = false;
         scanSec = 0.0; phase = 1.0; prerolled = false;
         static uint32_t seedCounter = 0x9E3779B9u;               /* Serum draws a fresh sequence for every note (two renders of the same settings differ) */
         seedCounter = seedCounter * 1664525u + 1013904223u; rng = seedCounter | 1u;       /* phase 1: a birth exactly at note-on. The window table is kept: it depends only on the shape settings */
     }
 
-    void release() { on = false; r = nullptr; own.reset(); for (auto &g : grains) g.alive = false; }
+    void release() { on = false; viewFrames = 0; r = nullptr; own.reset(); for (auto &g : grains) g.alive = false; }
 
     int liveGrains() const { int n = 0; for (const auto &g : grains) n += g.alive ? 1 : 0; return n; }
+
+    /* The grains sounding now, for a picture (the plugin's smpN_grains): each one's read position (0..1 of the sample it reads) and its window's level at its age
+     * (0..1), up to max of them. Read from another thread while the audio runs: a grain may be a block old, and the region is never touched (its length is kept). */
+    int view(float *pos01, float *level, int max) const
+    {
+        const long fr = viewFrames;
+        if (!on || fr < 2) return 0;
+        int k = 0;
+        for (int i = 0; i < kPool && k < max; i++) {
+            const Grain &g = grains[i];
+            if (!g.alive || g.lenSamp < 1) continue;
+            const float x = std::clamp((float) g.age / (float) g.lenSamp, 0.0f, 1.0f);
+            pos01[k] = std::clamp((float) (g.pos / (double) fr), 0.0f, 1.0f);
+            level[k] = std::clamp(win[(int) (x * (float) kWinN)], 0.0f, 1.0f);
+            k++;
+        }
+        return k;
+    }
 
     /* Adds n samples to l / rt. semis: pitch offset from the region's root (note - root, tuning, bend). gain: the slot's level (knob squared), as the sample slot has it.
      * What a grain latches at its birth: pitch, length, read position and the pile-up factor kGrainGain[M] (that each grain keeps its birth M and length under modulation is
@@ -355,6 +374,7 @@ private:
     float win[kWinN + 1] = {};
     int   winShape = -1;
     float winParam = 0.0f, winSkew = 0.0f;
+    long viewFrames = 0;              /* the region's length in frames while a note plays it (view() reads this, never the region) */
     double scanSec = 0.0;             /* how far the scan has moved since note-on, seconds of file (the integral of the scan rate) */
     double phase = 1.0;               /* the grid's phase at the start of the next block: a birth when it reaches 1 */
     bool prerolled = false;

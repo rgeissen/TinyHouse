@@ -177,6 +177,13 @@ public:
 
     /* The same swap, handing the old one back: a preset change clears a slot on the audio callback, and dropping the last reference there frees
      * the table or the samples (tens of MB) on that thread. The caller passes what it gets to the worker to free. */
+    /* The table an oscillator plays now, held for a read off the audio path (wtN_frame), as a block holds it. */
+    std::shared_ptr<const Wavetable> tableNow(int osc) const
+    {
+        if (osc < 0 || osc >= kOscs) return nullptr;
+        return std::atomic_load(&table[osc]);
+    }
+
     std::shared_ptr<Wavetable> takeTable(int osc)
     {
         if (osc < 0 || osc >= kOscs) return nullptr;

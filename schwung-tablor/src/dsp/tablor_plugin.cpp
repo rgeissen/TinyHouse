@@ -203,6 +203,9 @@ struct tablor_instance {
      * scheduling is refused, when TB_RENDER_SYNC is set, or when /data/UserData/schwung/tinyhouse_sync_render exists. */
     tb::AsyncRender async;
 
+    /* wtN_frame's reader: an oscillator of its own per slot, which only ever draws (it keeps the shaper's curve between reads) */
+    tb::WTOscillator frame_osc[TB_WT_SLOTS];
+
     /* The parameters the host has written lately (the Move's clip automation plays a knob by writing it; no write is announced to the remote UI, which only
      * hears a hardware knob turn). A ring of the last kLive changed parameter indices, newest last, served as `live_vals`. */
     enum { kLive = 24 };
@@ -1233,6 +1236,54 @@ static std::string tb_smp_digest(const tb::SampleSet &set)
         out += kQ[q < 0 ? 0 : q > 63 ? 63 : q];
     }
     return out;
+}
+
+/* wtN_frame: the oscillator's read as Voice::updateParams sets it up (position, bend, formant, shaper, sync, the Bend+ / Bend- and SelfPD warps), from the knobs:
+ * the frame while no voice sounds. The same laws as there; WT3 has no bend or formant. */
+static tb::VoicedWTParams tb_knob_osc(const float *P, int o)
+{
+    static const int kPos[3] = { TB_P_WT1_POS, TB_P_WT2_POS, TB_P_WT3_POS }, kSync[3] = { TB_P_WT1_SYNC, TB_P_WT2_SYNC, TB_P_WT3_SYNC };
+    static const int kBend[3] = { TB_P_WT1_BEND, TB_P_WT2_BEND, -1 }, kForm[3] = { TB_P_WT1_FORMANT, TB_P_WT2_FORMANT, -1 };
+    static const int kShape[3] = { TB_P_WT1_WSHAPE, TB_P_WT2_WSHAPE, TB_P_WT3_WSHAPE }, kSg[3] = { TB_P_WT1_SGAIN, TB_P_WT2_SGAIN, TB_P_WT3_SGAIN }, kSo[3] = { TB_P_WT1_SOUT, TB_P_WT2_SOUT, TB_P_WT3_SOUT };
+    static const int kXw[3] = { TB_P_WT1_XW, TB_P_WT2_XW, TB_P_WT3_XW }, kXa[3] = { TB_P_WT1_XA, TB_P_WT2_XA, TB_P_WT3_XA }, kXs[3] = { TB_P_WT1_XS, TB_P_WT2_XS, TB_P_WT3_XS };
+    static const int kXw2[3] = { TB_P_WT1_XW2, TB_P_WT2_XW2, TB_P_WT3_XW2 }, kXa2[3] = { TB_P_WT1_XA2, TB_P_WT2_XA2, TB_P_WT3_XA2 }, kXs2[3] = { TB_P_WT1_XS2, TB_P_WT2_XS2, TB_P_WT3_XS2 };
+    tb::VoicedWTParams v;
+    v.position = std::clamp(tb::pot01(P[kPos[o]]), 0.0f, 1.0f);
+    v.sync = std::clamp(tb::pot01(P[kSync[o]]), 0.0f, 1.0f);
+    v.bend = kBend[o] < 0 ? 0.0f : std::clamp(tb::potBipolar(P[kBend[o]]), -1.0f, 1.0f);
+    v.formant = kForm[o] < 0 ? 0.0f : std::clamp(tb::potBipolar(P[kForm[o]]), -1.0f, 1.0f);
+    v.shape = std::clamp((int) P[kShape[o]], 0, 5);
+    if (v.shape >= 2 && v.shape != 5) {
+        v.shapeGain = 0.02f * std::pow(15000.0f, P[kSg[o]] / 127.0f);
+        v.shapeOut = 0.5f * std::pow(120.0f, P[kSo[o]] / 127.0f);
+    }
+    v.curveMode = std::clamp((int) P[kSg[o]], 0, 63);
+    v.curveAmt = std::clamp(P[kSo[o]] / 127.0f, 0.0f, 1.0f);
+    v.xwarp = std::clamp((int) P[kXw[o]], 0, 9); v.xamount = std::clamp(P[kXa[o]] * 0.001f, 0.0f, 1.0f); v.xsrc = std::clamp((int) P[kXs[o]], 0, 4);
+    v.xwarp2 = std::clamp((int) P[kXw2[o]], 0, 9); v.xamount2 = std::clamp(P[kXa2[o]] * 0.001f, 0.0f, 1.0f); v.xsrc2 = std::clamp((int) P[kXs2[o]], 0, 4);
+    v.bendM = 1.0f;
+    if (v.xwarp >= 8) { const float m = tb::serumBendSlope(v.xamount); v.bendM *= v.xwarp == 8 ? 1.0f / m : m; v.xwarp = 0; }
+    if (v.xwarp2 >= 8) { const float m = tb::serumBendSlope(v.xamount2); v.bendM *= v.xwarp2 == 8 ? 1.0f / m : m; v.xwarp2 = 0; }
+    return v;
+}
+
+/* VoicedWTOscillator::renderStack's Params for one stream, with the warp slots read as processAdding reads them: SelfPD's depth, and an FM / PD warp marked (it
+ * takes the modulated path, where sync does not run; drawCycle reads only whether these are set). */
+static void tb_frame_params(const tb::VoicedWTParams &vp, tb::WTOscillator::Params &p)
+{
+    static const float kMarked = 0.0f;
+    p.position = vp.position; p.bend = vp.bend; p.formant = vp.formant; p.bendM = vp.bendM;
+    p.asym = vp.asym; p.fold = vp.fold; p.sync = vp.sync;
+    p.shape = vp.shape; p.shapeGain = vp.shapeGain; p.shapeOut = vp.shapeOut; p.curveMode = vp.curveMode; p.curveAmt = vp.curveAmt;
+    p.selfPd = 0.0f; p.pmod = p.fmod = nullptr;
+    for (int k = 0; k < 2; k++) {
+        const int w = k ? vp.xwarp2 : vp.xwarp;
+        const float a = std::clamp(k ? vp.xamount2 : vp.xamount, 0.0f, 1.0f);
+        if (w < 1 || w > 7 || a <= 0.0f) continue;
+        if (w == 7) p.selfPd = tb::selfPdCycles(a);
+        else if (w == 3) p.fmod = &kMarked;
+        else if (w == 4) p.pmod = &kMarked;
+    }
 }
 
 static void tb_publish_shape(tablor_instance *inst, int osc, const tb::Wavetable &wt)
@@ -2283,6 +2334,54 @@ static int tb_get_param(void *instance, const char *key, char *buf, int buf_len)
     if (tb_is_wt_key(key, "_shape")) {
         auto sp = inst->shape(tb_key_slot(key));
         return write_str(buf, buf_len, sp ? sp->c_str() : "");
+    }
+
+    /* The frame each oscillator plays now, drawable: "128,<data>", one cycle as the oscillator reads it (WTOscillator::drawCycle: the frames either side of Position
+     * blended, the phase map, sync, SelfPD, the shaper), as the newest sounding voice has it (a route moving Position moves it), as the knobs have it while none
+     * sounds. 64 levels over -1..1, scaled down together where a shaper drives past full scale. Asked every frame while a screen shows it: no allocation, nothing
+     * that waits on the audio (the table is held for the read as a block holds it). */
+    if (tb_is_wt_key(key, "_frame")) {
+        const int o = tb_key_slot(key);
+        const std::shared_ptr<const tb::Wavetable> t = inst->engine.tableNow(o);
+        if (!t || t->size() < 1) return write_str(buf, buf_len, "");
+        const tb::Voice *v = inst->engine.newestVoice();
+        tb::WTOscillator::Params p;
+        tb_frame_params(v ? v->oscParams(o) : tb_knob_osc(inst->params(), o), p);
+        constexpr int N = 128;
+        float s[N];
+        tb::WTOscillator &fo = inst->frame_osc[o];
+        fo.setWavetable(t.get());
+        fo.drawCycle(p, s, N);
+        fo.setWavetable(nullptr);
+        float peak = 1.0f;
+        for (int i = 0; i < N; i++) peak = std::max(peak, std::fabs(s[i]));
+        char tmp[N + 8];
+        int n = snprintf(tmp, sizeof tmp, "%d,", N);
+        for (int i = 0; i < N; i++) {
+            const int q = (int) ((s[i] / peak + 1.0f) * 0.5f * 63.0f + 0.5f);
+            tmp[n++] = kQ[q < 0 ? 0 : q > 63 ? 63 : q];
+        }
+        tmp[n] = 0;
+        return write_str(buf, buf_len, tmp);
+    }
+
+    /* The grains a sample slot in its Granular kind plays now, drawable: "<count>,<data>", two characters a grain (its read position over 64 steps of the sample,
+     * its window's level at its age over 64), the newest sounding voice's, at most 64 grains; "0," while none sounds. Asked every frame while a screen shows it. */
+    if (!strcmp(key, "smp_grains") || !strcmp(key, "smp2_grains") || !strcmp(key, "smp3_grains")) {
+        const int sl = key[3] == '_' ? 0 : key[3] - '1';
+        constexpr int G = 64;
+        float pos[G], lvl[G];
+        const tb::Voice *v = inst->engine.newestVoice();
+        const int k = v ? v->grainCloud(sl).view(pos, lvl, G) : 0;
+        char tmp[2 * G + 8];
+        int n = snprintf(tmp, sizeof tmp, "%d,", k);
+        for (int i = 0; i < k; i++) {
+            const int a = (int) (pos[i] * 63.0f + 0.5f), b = (int) (lvl[i] * 63.0f + 0.5f);
+            tmp[n++] = kQ[a < 0 ? 0 : a > 63 ? 63 : a];
+            tmp[n++] = kQ[b < 0 ? 0 : b > 63 ? 63 : b];
+        }
+        tmp[n] = 0;
+        return write_str(buf, buf_len, tmp);
     }
 
     /* The sample slots' look (the grain page and the remote UI draw it), and which oscillators are sounding ("1,0,1" for WT1..WT3, read from the levels as they

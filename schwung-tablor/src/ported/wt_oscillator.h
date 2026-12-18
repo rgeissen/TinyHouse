@@ -148,6 +148,48 @@ public:
         }
     }
 
+    /* One cycle as the oscillator reads it at these params, for a picture (the plugin's wtN_frame): n points evenly over a cycle of the note, from the full-band
+     * level, with everything this class does to the table but the DC blocker: the two frames either side of Position blended (one frame of a stepped table),
+     * the phase map (Bend+ / Bend-, bend, formant), hard sync (the slave's 2^(3 sync) cycles to the note's, without its polyBLEP), SelfPD and the shaper.
+     * The warps another signal feeds (FM / PD / RM / AM, the filter warps) act on the stack after this and are not in it. Call it on an instance of its own:
+     * it keeps the shaper's curve; no allocation. */
+    void drawCycle(const Params &p, float *o, int n)
+    {
+        for (int i = 0; i < n; i++) o[i] = 0.0f;
+        if (!wt || wt->size() == 0 || n < 1) return;
+        const FrameTable *fa = nullptr, *fb = nullptr;
+        float frac = 0.0f;
+        posToFrames(p.position, fa, fb, frac);
+        if (!fa || !fb || fa->levels.empty() || fb->levels.empty() || fa->levels[0].size < 1 || fb->levels[0].size < 1) return;
+        const MipLevel &la = fa->levels[0], &lb = fb->levels[0];
+        if (p.shape == 5) prepareCurve(p.curveMode, p.curveAmt);
+        bendM = p.bendM;
+        const float formantMul = (p.formant != 0.0f) ? std::exp(p.formant * 1.60943791243f) : 1.0f;
+        const auto read = [&](float at) {
+            const float ph = distort(std::min(kAlmostOne, at), p.bend, formantMul);
+            float s = FrameTable::readLinear(la, ph);
+            if (frac > 0.0f)
+                s += (FrameTable::readLinear(lb, ph) - s) * frac;
+            return s;
+        };
+        /* as processAdding: sync only where no phase or frequency modulation takes the modulated path */
+        const bool sync = p.sync > 0.0f && !(p.pmod || p.fmod || p.selfPd > 0.0f);
+        const float cycles = sync ? std::exp2(p.sync * kSyncRangeSemis / 12.0f) : 1.0f;
+        for (int i = 0; i < n; i++) {
+            float at = (float) i / (float) n * cycles;
+            at -= std::floor(at);
+            float s = read(at);
+            if (p.selfPd > 0.0f)                           /* as processModulated: three fixed-point steps of y = x(p + z y) */
+                for (int it = 0; it < 3; it++) {
+                    float at2 = at + p.selfPd * (s * (1.0f / 0.9f));
+                    at2 -= std::floor(at2);
+                    s = read(at2);
+                }
+            postProcess(p, s);
+            o[i] = s;
+        }
+    }
+
 private:
     inline int posToIndex(float position) const
     {
